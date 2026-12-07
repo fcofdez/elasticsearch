@@ -244,7 +244,10 @@ public abstract class RetryableAction<Response> {
             final Exception topLevel = caughtExceptions.removeFirst();
             Exception suppressed;
             while ((suppressed = caughtExceptions.pollFirst()) != null) {
-                topLevel.addSuppressed(suppressed);
+                // an attempt can fail with an exception instance that failed an earlier one, which is not allowed to suppress itself
+                if (suppressed != topLevel) {
+                    topLevel.addSuppressed(suppressed);
+                }
             }
             return topLevel;
         }

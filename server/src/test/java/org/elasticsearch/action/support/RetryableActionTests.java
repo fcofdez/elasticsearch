@@ -18,6 +18,8 @@ import org.elasticsearch.core.TimeValue;
 import org.elasticsearch.test.ESTestCase;
 import org.junit.Before;
 
+import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.hamcrest.Matchers.lessThanOrEqualTo;
@@ -256,6 +258,61 @@ public class RetryableActionTests extends ESTestCase {
         // A second run will not occur because it is cancelled
         assertEquals(1, executedCount.get());
         expectThrows(ElasticsearchException.class, future::actionGet);
+    }
+
+    /**
+     * Runs an action whose attempts fail with the given exceptions in order, until all of them were used, and returns how it fails.
+     */
+    private Exception failWith(List<Exception> failures) {
+        final var executedCount = new AtomicInteger();
+        final var listener = new SubscribableListener<Boolean>();
+        final RetryableAction<Boolean> retryableAction = new RetryableAction<>(
+            logger,
+            taskQueue.getThreadPool(),
+            TimeValue.timeValueMillis(10),
+            TimeValue.timeValueSeconds(30),
+            listener,
+            EsExecutors.DIRECT_EXECUTOR_SERVICE
+        ) {
+
+            @Override
+            public void tryAction(ActionListener<Boolean> listener) {
+                listener.onFailure(failures.get(executedCount.getAndIncrement()));
+            }
+
+            @Override
+            public boolean shouldRetry(Exception e) {
+                return executedCount.get() < failures.size();
+            }
+        };
+        retryableAction.run();
+        taskQueue.runAllRunnableTasks();
+        while (taskQueue.hasDeferredTasks()) {
+            taskQueue.advanceTime();
+            taskQueue.runAllRunnableTasks();
+        }
+        assertEquals(failures.size(), executedCount.get());
+        return safeAwaitFailure(listener);
+    }
+
+    public void testFailingRepeatedlyWithTheSameException() {
+        final var failure = new ElasticsearchException("simulated failure");
+
+        final var reported = failWith(Collections.nCopies(randomIntBetween(2, 10), failure));
+
+        assertSame(failure, reported);
+        assertEquals(0, reported.getSuppressed().length);
+    }
+
+    public void testFailureThatRepeatsAnEarlierOneIsNotSuppressedInItself() {
+        final var first = new ElasticsearchException("simulated failure 1");
+        final var second = new ElasticsearchException("simulated failure 2");
+
+        final var reported = failWith(List.of(first, second, first));
+
+        assertSame(first, reported);
+        assertEquals(1, reported.getSuppressed().length);
+        assertSame(second, reported.getSuppressed()[0]);
     }
 
     public void testMaxDelayBound() {
