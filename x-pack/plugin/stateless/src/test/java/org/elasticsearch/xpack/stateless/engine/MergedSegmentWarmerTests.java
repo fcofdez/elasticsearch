@@ -53,6 +53,8 @@ public class MergedSegmentWarmerTests extends AbstractEngineTestCase {
 
     private boolean engineCreated = false;
     private final List<MergedSegmentWarmer> warmers = new ArrayList<>();
+    // the merge of the segment that the last call to warm warmed, for a listener to abort it
+    private final AtomicReference<MergePolicy.OneMerge> warmedMerge = new AtomicReference<>();
 
     @After
     public void assertWarningHeaders() {
@@ -236,6 +238,7 @@ public class MergedSegmentWarmerTests extends AbstractEngineTestCase {
                 final var leaf = reader.leaves().getFirst().reader();
                 final var mergedSegment = Lucene.segmentReader(leaf).getSegmentInfo();
                 final var merge = new MergePolicy.OneMerge(List.of(mergedSegment));
+                warmedMerge.set(merge);
                 warmer.onMergeStarted(mergedSegment, merge);
                 try {
                     warmer.warm(leaf);
@@ -247,6 +250,35 @@ public class MergedSegmentWarmerTests extends AbstractEngineTestCase {
                 }
             }
         }
+    }
+
+    public void testFailureOfTheListenerOfAMergeThatIsAbortedMeanwhileAbortsTheMerge() throws Exception {
+        // the failures that follow an abort are runtime exceptions as well, such as the one of a shard that is closed meanwhile
+        final Exception failure = randomFrom(
+            List.<Exception>of(
+                new IOException("simulated"),
+                new AlreadyClosedException("simulated"),
+                new EsRejectedExecutionException("simulated", true)
+            )
+        );
+        final var result = warm((segment, isAborted, listener) -> {
+            warmedMerge.get().setAborted();
+            listener.onFailure(failure);
+        });
+
+        assertThat(result.thrown(), instanceOf(MergePolicy.MergeAbortedException.class));
+        assertEquals(1, result.thrown().getSuppressed().length);
+        assertSame(failure, result.thrown().getSuppressed()[0]);
+    }
+
+    public void testMergeAbortedFailureOfTheListenerOfAMergeThatIsAbortedMeanwhileIsPropagated() throws Exception {
+        final var failure = new MergePolicy.MergeAbortedException("simulated");
+        final var result = warm((segment, isAborted, listener) -> {
+            warmedMerge.get().setAborted();
+            listener.onFailure(failure);
+        });
+
+        assertSame(failure, result.thrown());
     }
 
     public void testMergeAbortedFailureOfTheListenerIsPropagated() throws Exception {

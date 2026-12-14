@@ -20,9 +20,9 @@ import java.util.function.BooleanSupplier;
 /// listener is completed, and its segment is then discarded.
 ///
 /// A failure of the listener fails the merge, and with it the engine, which handles it as it does any failure of a merge. The merge is
-/// aborted and its segment discarded instead if the failure is a [org.apache.lucene.index.MergePolicy.MergeAbortedException]. It reports
-/// a failure by failing the listener, never by throwing: a throw is treated as a failure, so any work it started would then run after
-/// the segment is released.
+/// aborted and its segment discarded instead if the failure is a [org.apache.lucene.index.MergePolicy.MergeAbortedException], or if the
+/// merge is aborted by the time the failure arrives, as the segment is discarded anyway. It reports a failure by failing the listener,
+/// never by throwing: a throw is treated as a failure, so any work it started would then run after the segment is released.
 ///
 /// The segment is valid until the listener is completed, including when the merge is aborted meanwhile: an abort does not stop the merge
 /// thread from waiting. A merge that is already aborted when its segment is warmed is discarded without notifying the listener.

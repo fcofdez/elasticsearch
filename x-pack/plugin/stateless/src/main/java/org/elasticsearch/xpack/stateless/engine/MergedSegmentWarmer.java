@@ -33,10 +33,11 @@ import static org.elasticsearch.core.Strings.format;
 /// thread, and the slot of the merge in the merge thread pool, until the listener is completed. The listener is asynchronous to let an
 /// implementation that does not need the merge thread to wait stop doing so without changing its callers.
 ///
-/// A failure of the listener is passed on as is, so that the engine handles it, and a failure that is not a
-/// [MergePolicy.MergeAbortedException] fails the merge, and with it the engine, as the segment was not processed as expected. A
-/// [MergePolicy.MergeAbortedException] aborts the merge instead, and so does an interrupt of the merge thread while it waits, since the
-/// listener may still be pending. An aborted merge is discarded, and does not fail the engine.
+/// A failure of the listener is passed on as is, unless the merge is aborted as described below, so that the engine handles it, and a
+/// failure that is not a [MergePolicy.MergeAbortedException] fails the merge, and with it the engine, as the segment was not processed as
+/// expected. A [MergePolicy.MergeAbortedException] aborts the merge instead, and so does an interrupt of the merge thread while it waits,
+/// since the listener may still be pending, and any failure of the listener that arrives once the merge is aborted. An aborted merge is
+/// discarded, and does not fail the engine.
 ///
 /// Aborting the merge, e.g. when the engine is closed, does not stop the wait: the merge thread keeps waiting until the listener is
 /// completed, and closing the engine waits for it. The listener is told whether the merge is aborted, to stop early if it can. A merge
@@ -112,6 +113,13 @@ public class MergedSegmentWarmer implements IndexWriter.IndexReaderWarmer {
             throw aborted;
         } catch (ExecutionException e) {
             final var failure = e.getCause();
+            if (merge.isAborted() && failure instanceof MergePolicy.MergeAbortedException == false) {
+                final var aborted = new MergePolicy.MergeAbortedException(
+                    format("%s the listener of the merged segment [%s] failed after the merge was aborted", shardId, segmentName)
+                );
+                aborted.addSuppressed(failure);
+                throw aborted;
+            }
             // a MergeAbortedException, which is an IOException, aborts the merge, any other failure fails it
             if (failure instanceof IOException ioException) {
                 throw ioException;
