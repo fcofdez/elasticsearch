@@ -8,8 +8,10 @@
 package org.elasticsearch.xpack.stateless.objectstore;
 
 import org.apache.lucene.index.IndexFileNames;
+import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.store.Directory;
 import org.apache.lucene.store.IOContext;
+import org.elasticsearch.ExceptionsHelper;
 import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.action.ActionRunnable;
 import org.elasticsearch.action.support.RefCountingListener;
@@ -970,7 +972,8 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
      * callers must serialize dependent writes themselves.
      *
      * @param blobContainer  the container the blob is written to, which must be the one of the shard and of the primary term of the blob
-     * @param blobAttributes the attributes that describe the blob in the upload duration metric
+     * @param blobAttributes the attributes that describe the blob in the upload duration metric, of which the kind of blob is also the one
+     *                       of the metrics of the parts
      */
     void uploadBlob(
         BlobContainer blobContainer,
@@ -1892,7 +1895,8 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
      */
     static final String UPLOAD_SUCCESS_ATTRIBUTE_KEY = "es_upload_success";
     /**
-     * Attribute of the upload duration histogram telling which kind of blob was uploaded.
+     * Attribute of the upload duration histogram, and of the histograms of the parts of a multipart upload, telling which kind of blob was
+     * uploaded.
      */
     static final String UPLOAD_KIND_ATTRIBUTE_KEY = "es_upload_kind";
     static final String MERGE_UPLOAD_KIND = "merge";
@@ -1929,9 +1933,15 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
             listener.onFailure(e);
         }
 
+        private Map<String, Object> partAttributes(boolean multipart) {
+            final Object kind = blobAttributes.get(UPLOAD_KIND_ATTRIBUTE_KEY);
+            return kind == null ? Map.of("multipart", multipart) : Map.of("multipart", multipart, UPLOAD_KIND_ATTRIBUTE_KEY, kind);
+        }
+
         @Override
         protected void doRun() {
             boolean success = false;
+            boolean abortedMerge = false;
             final long objectStoreQueueWaitMs = TimeValue.nsecToMSec(threadPool.relativeTimeInNanos() - enqueuedAtNanos);
             final long uploadIoStartMillis = threadPool.relativeTimeInMillis();
             try {
@@ -1965,7 +1975,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
                             if (recordedOffsets.add(offset)) {
                                 bccMultipartUploadPartStartLatencyHistogram.record(
                                     TimeUnit.NANOSECONDS.toMillis(threadPool.relativeTimeInNanos() - uploadStartNanos),
-                                    Map.of("multipart", length < totalSizeInBytes)
+                                    partAttributes(length < totalSizeInBytes)
                                 );
                             }
 
@@ -1974,7 +1984,7 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
                                 blob.openRangedStream(offset, length),
                                 () -> bccMultipartUploadPartDurationHistogram.record(
                                     TimeUnit.NANOSECONDS.toMillis(threadPool.relativeTimeInNanos() - partOpenedNanos),
-                                    Map.of("multipart", length < totalSizeInBytes)
+                                    partAttributes(length < totalSizeInBytes)
                                 )
                             );
                         },
@@ -2009,12 +2019,16 @@ public class ObjectStoreService extends AbstractLifecycleComponent implements Cl
                 success = true;
             } catch (IOException e) {
                 // TODO GoogleCloudStorageBlobStore should throw IOException too (https://github.com/elastic/elasticsearch/issues/92357)
+                // the abort of a merge is not a failure of the object store, so it is not recorded as one
+                abortedMerge = ExceptionsHelper.unwrap(e, MergePolicy.MergeAbortedException.class) != null;
                 onFailure(e);
             } finally {
                 final long uploadIoMs = threadPool.relativeTimeInMillis() - uploadIoStartMillis;
-                final Map<String, Object> attributes = new HashMap<>(blobAttributes);
-                attributes.put(UPLOAD_SUCCESS_ATTRIBUTE_KEY, success);
-                bccObjectStoreUploadDurationHistogram.record(uploadIoMs, attributes);
+                if (success || abortedMerge == false) {
+                    final Map<String, Object> attributes = new HashMap<>(blobAttributes);
+                    attributes.put(UPLOAD_SUCCESS_ATTRIBUTE_KEY, success);
+                    bccObjectStoreUploadDurationHistogram.record(uploadIoMs, attributes);
+                }
                 if (success) {
                     listener.onResponse(new UploadTiming(objectStoreQueueWaitMs, uploadIoMs));
                 }

@@ -1901,19 +1901,18 @@ public class ObjectStoreServiceTests extends ESTestCase {
                 measurements.stream().map(Measurement::getLong).toList(),
                 equalTo(isMultipart ? List.of(10L, 30L, 60L) : List.of(10L))
             );
+            // the commit uploads have no other attribute than whether the upload is multipart, in particular not the kind of a merge blob
+            final var partAttributes = Map.<String, Object>of("multipart", isMultipart);
             assertThat(
-                measurements.stream().map(m -> m.attributes().get("multipart")).toList(),
-                equalTo(isMultipart ? List.of(true, true, true) : List.of(false))
+                measurements.stream().map(Measurement::attributes).toList(),
+                equalTo(isMultipart ? List.of(partAttributes, partAttributes, partAttributes) : List.of(partAttributes))
             );
 
             final var partDurations = meterRegistry.getRecorder()
                 .getMeasurements(InstrumentType.LONG_HISTOGRAM, ObjectStoreService.BCC_UPLOAD_PART_DURATION_HISTOGRAM);
             assertThat(partDurations.size(), equalTo((isMultipart ? 3 : 1) * (1 + retriesPerPart)));
             assertTrue(partDurations.stream().allMatch(m -> m.getLong() >= 0L));
-            assertThat(
-                partDurations.stream().map(m -> m.attributes().get("multipart")).distinct().toList(),
-                equalTo(isMultipart ? List.of(true) : List.of(false))
-            );
+            assertThat(partDurations.stream().map(Measurement::attributes).distinct().toList(), equalTo(List.of(partAttributes)));
 
             final var objectStoreUploads = meterRegistry.getRecorder()
                 .getMeasurements(InstrumentType.LONG_HISTOGRAM, BccUploadMetrics.BCC_OBJECT_STORE_UPLOAD_DURATION_HISTOGRAM_METRIC);

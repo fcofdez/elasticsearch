@@ -7,6 +7,7 @@
 
 package org.elasticsearch.xpack.stateless.objectstore;
 
+import org.apache.lucene.index.MergePolicy;
 import org.apache.lucene.util.StringHelper;
 import org.elasticsearch.action.support.SubscribableListener;
 import org.elasticsearch.cluster.project.TestProjectResolvers;
@@ -37,6 +38,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -191,6 +193,23 @@ public class BlobUploadTests extends ESTestCase {
         }
     }
 
+    public void testAbortOfTheMergeIsNotRecordedAsAFailedUpload() throws Exception {
+        final long primaryTerm = randomLongBetween(1, 42);
+        try (var node = node(primaryTerm)) {
+            final var aborted = new MergePolicy.MergeAbortedException("simulated abort of the merge");
+            final var abortedBlob = new TestBlob(node.shardId, primaryTerm, randomBytes(), () -> { throw aborted; });
+
+            assertThat(safeAwaitFailure(upload(node, abortedBlob)), sameInstance(aborted));
+
+            // the sample of an upload is recorded right after its listener is completed, so the one of an upload that follows it is the
+            // last that could be recorded
+            final var blob = new TestBlob(node.shardId, primaryTerm, randomBytes());
+            safeAwait(upload(node, blob));
+            // the only sample is the one of the upload that succeeded
+            assertBusy(() -> assertUploadDurationRecorded(true));
+        }
+    }
+
     public void testMergeBlobIsUploadedAndRecordedWithTheMergeKind() throws Exception {
         final long primaryTerm = randomLongBetween(1, 42);
         try (var node = node(primaryTerm)) {
@@ -214,6 +233,80 @@ public class BlobUploadTests extends ESTestCase {
                     )
                 )
             );
+        }
+    }
+
+    public void testPartsOfAMergeBlobAreRecordedWithTheMergeKind() throws Exception {
+        final long primaryTerm = randomLongBetween(1, 42);
+        try (
+            var node = new FakeStatelessNode(
+                this::newEnvironment,
+                this::newNodeEnvironment,
+                xContentRegistry(),
+                primaryTerm,
+                TestProjectResolvers.DEFAULT_PROJECT_ONLY,
+                meterRegistry
+            ) {
+                @Override
+                protected Settings nodeSettings() {
+                    return Settings.builder()
+                        .put(super.nodeSettings())
+                        .put(ObjectStoreService.OBJECT_STORE_CONCURRENT_MULTIPART_UPLOADS.getKey(), true)
+                        .build();
+                }
+
+                @Override
+                public BlobContainer wrapBlobContainer(BlobPath path, BlobContainer innerContainer) {
+                    return new FilterBlobContainer(innerContainer) {
+                        @Override
+                        protected BlobContainer wrapChild(BlobContainer child) {
+                            return child;
+                        }
+
+                        @Override
+                        public boolean supportsConcurrentMultipartUploads() {
+                            return true;
+                        }
+
+                        // asks for the blob as a single part, as the repositories ask for each of its parts, to record their metrics
+                        @Override
+                        public void writeBlobAtomic(
+                            OperationPurpose purpose,
+                            String blobName,
+                            long blobSize,
+                            BlobMultiPartInputStreamProvider provider,
+                            boolean failIfAlreadyExists,
+                            Executor executor
+                        ) throws IOException {
+                            provider.apply(0, blobSize).close();
+                        }
+                    };
+                }
+            }
+        ) {
+            final byte[] bytes = randomBytes();
+            final var blob = new TestBlob(node.shardId, primaryTerm, bytes) {
+                @Override
+                public boolean supportsRangedStreams() {
+                    return true;
+                }
+
+                @Override
+                public InputStream openRangedStream(long offset, long length) {
+                    return new ByteArrayInputStream(bytes, Math.toIntExact(offset), Math.toIntExact(length));
+                }
+            };
+            final var listener = new SubscribableListener<UploadTiming>();
+
+            node.objectStoreService.uploadMergeBlob(container(node, primaryTerm), blob, listener);
+            safeAwait(listener);
+
+            final var expectedAttributes = Map.of("multipart", false, ObjectStoreService.UPLOAD_KIND_ATTRIBUTE_KEY, "merge");
+            for (var histogram : List.of(PART_START_LATENCY, PART_DURATION)) {
+                final var parts = measurements(histogram);
+                assertThat(histogram, parts, hasSize(1));
+                assertThat(histogram, parts.getFirst().attributes(), equalTo(expectedAttributes));
+            }
         }
     }
 
